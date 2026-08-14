@@ -1,20 +1,19 @@
 <?php
 require_once 'db_connect.php';
 $message = '';
+
 if ($_SERVER['REQUEST_METHOD'] == 'POST') {
-    $email = mysqli_real_escape_string($conn, $_POST['email']);
-    $password = mysqli_real_escape_string($conn, $_POST['password']);
-    $confirm_password = mysqli_real_escape_string($conn, $_POST['confirm_password']);
-    $full_name = mysqli_real_escape_string($conn, $_POST['full_name']);
-    
-    if ($password !== $confirm_password) {
-        $message = "Passwords do not match!";
+    $full_name = mysqli_real_escape_string($conn, trim($_POST['full_name']));
+    $username  = mysqli_real_escape_string($conn, trim($_POST['username']));
+    $email     = mysqli_real_escape_string($conn, trim($_POST['email']));
+    $password  = $_POST['password'];
+    $check_user = mysqli_query($conn, "SELECT user_id FROM user WHERE username = '$username' OR email = '$email'");
+    if ($check_user && mysqli_num_rows($check_user) > 0) {
+        $message = "Username or Email address is already registered!";
     } else {
         $hashed_password = password_hash($password, PASSWORD_DEFAULT);
-        
-        $sql = "INSERT INTO user (email, password, full_name) 
-                VALUES ('$email', '$hashed_password', '$full_name')";
-                
+        $sql = "INSERT INTO user (username, email, password, full_name, role) 
+                VALUES ('$username', '$email', '$hashed_password', '$full_name', 'staff')";
         if (mysqli_query($conn, $sql)) {
             header("Location: login.php?signup=success");
             exit();
@@ -57,16 +56,16 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST') {
                 <input type="text" name="full_name" required>
             </div>
             <div class="form-group">
+                <label>Username</label>
+                <input type="text" name="username" required>
+            </div>
+            <div class="form-group">
                 <label>Email</label>
                 <input type="email" name="email" required>
             </div>
             <div class="form-group">
                 <label>Password</label>
                 <input type="password" name="password" required>
-            </div>
-            <div class="form-group">
-                <label>Confirm Password</label>
-                <input type="password" name="confirm_password" required>
             </div>
             <button type="submit" class="btn" style="width:100%;">Sign Up</button>
         </form>

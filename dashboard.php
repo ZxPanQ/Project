@@ -10,7 +10,7 @@ if (!isset($_SESSION['user_id'])) {
 $page = isset($_GET['page']) ? $_GET['page'] : 'home';
 $user_role = isset($_SESSION['role']) ? $_SESSION['role'] : 'staff';
 
-$admin_only_pages = ['products', 'suppliers', 'purchases', 'users'];
+$admin_only_pages = ['products', 'suppliers', 'users'];
 
 if (in_array($page, $admin_only_pages) && $user_role !== 'admin') {
     $page = 'access_denied';
