@@ -45,7 +45,7 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST') {
 </head>
 <body>
     <div class="auth-card">
-        <a href="index.php" class="back-home">&larr; Back to Home</a>
+        <a href="landing.php" class="back-home">&larr; Back to Home</a>
         <h2>Create Staff Account</h2>
         <?php if (!empty($message)): ?>
             <div class="alert"><?php echo $message; ?></div>
