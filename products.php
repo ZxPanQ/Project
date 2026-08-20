@@ -1,27 +1,22 @@
 <?php
 $user_role = isset($_SESSION['role']) ? $_SESSION['role'] : 'staff';
-
 if (isset($_POST['add_category']) && $user_role === 'admin') {
     $cat = mysqli_real_escape_string($conn, $_POST['category_name']);
     mysqli_query($conn, "INSERT INTO category (category_name) VALUES ('$cat')");
 }
-
 if (isset($_POST['add_product']) && $user_role === 'admin') {
     $name = mysqli_real_escape_string($conn, $_POST['product_name']);
     $cat_id = (int)$_POST['category_id'];
     $price = (float)$_POST['unit_price'];
     mysqli_query($conn, "INSERT INTO product (category_id, product_name, unit_price) VALUES ('$cat_id', '$name', '$price')");
 }
-
 if (isset($_POST['update_product']) && $user_role === 'admin') {
     $product_id = (int)$_POST['product_id'];
     $name = mysqli_real_escape_string($conn, $_POST['product_name']);
     $cat_id = (int)$_POST['category_id'];
     $price = (float)$_POST['unit_price'];
-    
     mysqli_query($conn, "UPDATE product SET product_name = '$name', category_id = '$cat_id', unit_price = '$price' WHERE product_id = '$product_id'");
 }
-
 if (isset($_POST['delete_product']) && $user_role === 'admin') {
     $delete_id = (int)$_POST['product_id'];
     mysqli_query($conn, "DELETE FROM product WHERE product_id = '$delete_id'");
@@ -33,6 +28,7 @@ if (isset($_POST['delete_product']) && $user_role === 'admin') {
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Products & Categories</title>
+    <link rel="stylesheet" href="https://cdn.datatables.net/1.13.6/css/jquery.dataTables.min.css">
     <style>
         .modal {
             display: none; 
@@ -69,7 +65,6 @@ if (isset($_POST['delete_product']) && $user_role === 'admin') {
             <button type="submit" name="add_category" class="btn">Save Category</button>
         </form>
     </div>
-
     <div class="content-box">
         <h3>Add New Product</h3>
         <form method="POST" style="display:flex; gap:10px; margin-top:10px; flex-wrap:wrap;">
@@ -88,10 +83,9 @@ if (isset($_POST['delete_product']) && $user_role === 'admin') {
         </form>
     </div>
     <?php endif; ?>
-
     <div class="content-box">
         <h3>Product List</h3>
-        <table>
+        <table id="productTable" class="display" style="width:100%">
             <thead>
                 <tr>
                     <th>ID</th>
@@ -113,7 +107,6 @@ if (isset($_POST['delete_product']) && $user_role === 'admin') {
                             <td>{$prod_name}</td>
                             <td>{$row['category_name']}</td>
                             <td>Rs. " . number_format($row['unit_price'], 2) . "</td>";
-                    
                     if ($user_role === 'admin') {
                         echo "<td style='display:flex; gap:5px;'>
                                 <button type='button' class='btn' style='background-color:#3498db; color:white; border:none; padding:5px 10px; cursor:pointer;' 
@@ -126,14 +119,12 @@ if (isset($_POST['delete_product']) && $user_role === 'admin') {
                                 </form>
                             </td>";
                     }
-
                     echo "</tr>";
                 }
                 ?>
             </tbody>
         </table>
     </div>
-
     <?php if ($user_role === 'admin'): ?>
     <div id="editModal" class="modal">
         <div class="modal-content">
@@ -141,12 +132,10 @@ if (isset($_POST['delete_product']) && $user_role === 'admin') {
             <h3 style="margin-bottom:15px;">Edit Product</h3>
             <form method="POST" style="display:flex; flex-direction:column; gap:12px;">
                 <input type="hidden" name="product_id" id="edit_product_id">
-                
                 <div>
                     <label style="display:block; font-size:0.85rem; margin-bottom:4px;">Product Name</label>
                     <input type="text" name="product_name" id="edit_product_name" required style="width:100%; padding:8px; box-sizing:border-box;">
                 </div>
-
                 <div>
                     <label style="display:block; font-size:0.85rem; margin-bottom:4px;">Category</label>
                     <select name="category_id" id="edit_category_id" required style="width:100%; padding:8px; box-sizing:border-box;">
@@ -158,33 +147,33 @@ if (isset($_POST['delete_product']) && $user_role === 'admin') {
                         ?>
                     </select>
                 </div>
-
                 <div>
                     <label style="display:block; font-size:0.85rem; margin-bottom:4px;">Selling Price (Rs.)</label>
                     <input type="number" step="0.01" name="unit_price" id="edit_unit_price" required style="width:100%; padding:8px; box-sizing:border-box;">
                 </div>
-
                 <button type="submit" name="update_product" class="btn" style="background-color:#2ecc71; color:white; padding:10px; border:none; cursor:pointer; font-weight:bold; margin-top:5px;">
                     Update Product
                 </button>
             </form>
         </div>
     </div>
-
+    <?php endif; ?>
+    <script src="https://code.jquery.com/jquery-3.7.0.min.js"></script>
+    <script src="https://cdn.datatables.net/1.13.6/js/jquery.dataTables.min.js"></script>
     <script>
+        $(document).ready(function() {
+            $('#productTable').DataTable();
+        });
         function openEditModal(id, name, categoryId, price) {
             document.getElementById('edit_product_id').value = id;
             document.getElementById('edit_product_name').value = name;
             document.getElementById('edit_category_id').value = categoryId;
             document.getElementById('edit_unit_price').value = price;
-            
             document.getElementById('editModal').style.display = 'block';
         }
-
         function closeEditModal() {
             document.getElementById('editModal').style.display = 'none';
         }
-
         window.onclick = function(event) {
             var modal = document.getElementById('editModal');
             if (event.target == modal) {
@@ -192,6 +181,5 @@ if (isset($_POST['delete_product']) && $user_role === 'admin') {
             }
         }
     </script>
-    <?php endif; ?>
 </body>
 </html>
