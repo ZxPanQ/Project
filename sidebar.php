@@ -10,8 +10,8 @@
     <h2>Local Shop System</h2>
     <nav>
         <a href="dashboard.php?page=home">Dashboard Home</a>
-        <a href="dashboard.php?page=products">Products & Categories</a>
-        <a href="dashboard.php?page=inventory">Inventory & Batches</a>
+        <a href="dashboard.php?page=products">Products and Categories</a>
+        <a href="dashboard.php?page=inventory">Inventory and Batches</a>
         <a href="dashboard.php?page=sales">Sales / POS</a>
         <a href="dashboard.php?page=suppliers">Suppliers</a>
         <a href="dashboard.php?page=purchases">Purchases</a>

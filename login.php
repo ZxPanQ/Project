@@ -51,7 +51,7 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST') {
 </head>
 <body>
     <div class="auth-card">
-        <a href="landing.php" class="back-home">&larr; Back to Home</a>
+        <a href="index.php" class="back-home">Back to Home</a>
         <h2>Account Login</h2>
         <?php if (isset($_GET['signup']) && $_GET['signup'] == 'success'): ?>
             <div class="alert" style="background-color: #d4edda; color: #155724;">Account created! You can now log in.</div>
@@ -61,12 +61,12 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST') {
         <?php endif; ?>
         <form method="POST" action="login.php">
             <div class="form-group">
-                <label>Email Address</label>
-                <input type="email" name="email" required>
+                <label>Username</label>
+                <input type="email" name="email" placeholder="e.g: abc@gmail.com" required>
             </div>
             <div class="form-group">
                 <label>Password</label>
-                <input type="password" name="password" required>
+                <input type="password" name="password" placeholder="******" required>
             </div>
             <button type="submit" class="btn" style="width:100%;">Login</button>
         </form>
