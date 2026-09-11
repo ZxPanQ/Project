@@ -1,17 +1,13 @@
 <?php
 session_start();
 require_once 'db_connect.php';
-
 if (!isset($_SESSION['user_id'])) {
     header("Location: login.php");
     exit();
 }
-
 $page = isset($_GET['page']) ? $_GET['page'] : 'home';
 $user_role = isset($_SESSION['role']) ? $_SESSION['role'] : 'staff';
-
 $admin_only_pages = ['products', 'suppliers', 'users'];
-
 if (in_array($page, $admin_only_pages) && $user_role !== 'admin') {
     $page = 'access_denied';
 }
@@ -29,13 +25,12 @@ if (in_array($page, $admin_only_pages) && $user_role !== 'admin') {
         <div class="main-content">
             <header style="margin-bottom: 20px; display: flex; justify-content: space-between; align-items: center;">
                 <h1>Welcome, <?php echo htmlspecialchars($_SESSION['full_name']); ?></h1>
-                <span style="background: #e2e8f0; padding: 5px 12px; border-radius: 15px; font-size: 0.85rem; font-weight: bold; text-transform: uppercase;">
-                    Role: <?php echo htmlspecialchars($user_role); ?>
-                </span>
+                <a href="dashboard.php?page=profile" style="background: #e2e8f0; color: #333; padding: 6px 14px; border-radius: 15px; font-size: 0.85rem; font-weight: bold; text-decoration: none; text-transform: uppercase; display: inline-flex; align-items: center; gap: 6px;">
+                     Profile (<?php echo htmlspecialchars($user_role); ?>)
+                </a>
             </header>
             <?php
-            $allowed_pages = ['home', 'products', 'inventory', 'sales', 'suppliers', 'purchases', 'records', 'users'];
-            
+            $allowed_pages = ['home', 'products', 'inventory', 'sales', 'suppliers', 'purchases', 'records', 'users', 'profile'];
             if ($page === 'access_denied') {
                 echo "<div class='content-box' style='color: #721c24; background-color: #f8d7da; border-color: #f5c6cb;'>
                         <h3>Access Denied</h3>

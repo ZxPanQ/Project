@@ -16,7 +16,6 @@
         <a href="dashboard.php?page=suppliers">Suppliers</a>
         <a href="dashboard.php?page=purchases">Purchases</a>
         <a href="dashboard.php?page=records">Records Log</a>
-        <a href="logout.php" style="color: #e74c3c;">Logout</a>
     </nav>
 </div>
 </body>
