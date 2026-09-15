@@ -1,22 +1,26 @@
 <?php
 $user_role = isset($_SESSION['role']) ? $_SESSION['role'] : 'staff';
+
 if (isset($_POST['add_category']) && $user_role === 'admin') {
     $cat = mysqli_real_escape_string($conn, $_POST['category_name']);
     mysqli_query($conn, "INSERT INTO category (category_name) VALUES ('$cat')");
 }
+
 if (isset($_POST['add_product']) && $user_role === 'admin') {
-    $name = mysqli_real_escape_string($conn, $_POST['product_name']);
+    $name   = mysqli_real_escape_string($conn, $_POST['product_name']);
     $cat_id = (int)$_POST['category_id'];
-    $price = (float)$_POST['unit_price'];
+    $price  = (float)$_POST['unit_price'];
     mysqli_query($conn, "INSERT INTO product (category_id, product_name, unit_price) VALUES ('$cat_id', '$name', '$price')");
 }
+
 if (isset($_POST['update_product']) && $user_role === 'admin') {
     $product_id = (int)$_POST['product_id'];
-    $name = mysqli_real_escape_string($conn, $_POST['product_name']);
-    $cat_id = (int)$_POST['category_id'];
-    $price = (float)$_POST['unit_price'];
+    $name       = mysqli_real_escape_string($conn, $_POST['product_name']);
+    $cat_id     = (int)$_POST['category_id'];
+    $price      = (float)$_POST['unit_price'];
     mysqli_query($conn, "UPDATE product SET product_name = '$name', category_id = '$cat_id', unit_price = '$price' WHERE product_id = '$product_id'");
 }
+
 if (isset($_POST['delete_product']) && $user_role === 'admin') {
     $delete_id = (int)$_POST['product_id'];
     mysqli_query($conn, "DELETE FROM product WHERE product_id = '$delete_id'");
@@ -42,10 +46,10 @@ if (isset($_POST['delete_product']) && $user_role === 'admin') {
         }
         .modal-content {
             background-color: #fff; 
-            margin: 10% auto; 
+            margin: 5% auto; 
             padding: 20px; 
             border-radius: 5px; 
-            width: 400px;
+            width: 450px;
             max-width: 90%;
         }
         .close-btn {
@@ -92,39 +96,81 @@ if (isset($_POST['delete_product']) && $user_role === 'admin') {
                     <th>Product</th>
                     <th>Category</th>
                     <th>Price</th>
-                    <?php if ($user_role === 'admin'): ?>
-                        <th>Action</th>
-                    <?php endif; ?>
+                    <th>Qty Left</th>
+                    <th>Action</th>
                 </tr>
             </thead>
             <tbody>
                 <?php
-                $prods = mysqli_query($conn, "SELECT p.*, c.category_name FROM product p JOIN category c ON p.category_id = c.category_id ORDER BY p.product_id ASC");
+                $query = "SELECT p.*, c.category_name,
+                          COALESCE((SELECT SUM(quantity) FROM purchase_item WHERE product_id = p.product_id), 0) AS total_purchased,
+                          COALESCE((SELECT SUM(quantity) FROM sales_item WHERE product_id = p.product_id), 0) AS total_sold
+                          FROM product p 
+                          JOIN category c ON p.category_id = c.category_id 
+                          ORDER BY p.product_id ASC";
+                
+                $prods = mysqli_query($conn, $query);
                 while ($row = mysqli_fetch_assoc($prods)) {
-                    $prod_name = htmlspecialchars($row['product_name'], ENT_QUOTES);
+                    $prod_name       = htmlspecialchars($row['product_name'], ENT_QUOTES);
+                    $cat_name        = htmlspecialchars($row['category_name'], ENT_QUOTES);
+                    $formatted_price = number_format($row['unit_price'], 2);
+                    
+                    $purchased = (int)$row['total_purchased'];
+                    $sold      = (int)$row['total_sold'];
+                    $qty_left  = $purchased - $sold;
+
                     echo "<tr>
                             <td>{$row['product_id']}</td>
                             <td>{$prod_name}</td>
-                            <td>{$row['category_name']}</td>
-                            <td>Rs. " . number_format($row['unit_price'], 2) . "</td>";
+                            <td>{$cat_name}</td>
+                            <td>Rs. {$formatted_price}</td>
+                            <td><strong>{$qty_left}</strong></td>
+                            <td style='display:flex; gap:5px;'>
+                                <button type='button' class='btn' style='background-color:#27ae60; color:white; border:none; padding:5px 10px; cursor:pointer;' 
+                                    onclick='openViewModal({$row['product_id']}, \"{$prod_name}\", \"{$cat_name}\", \"{$formatted_price}\", {$purchased}, {$sold}, {$qty_left})'>
+                                    View
+                                </button>";
                     if ($user_role === 'admin') {
-                        echo "<td style='display:flex; gap:5px;'>
-                                <button type='button' class='btn' style='background-color:#3498db; color:white; border:none; padding:5px 10px; cursor:pointer;' 
+                        echo "  <button type='button' class='btn' style='background-color:#3498db; color:white; border:none; padding:5px 10px; cursor:pointer;' 
                                     onclick='openEditModal({$row['product_id']}, \"{$prod_name}\", {$row['category_id']}, {$row['unit_price']})'>
                                     Edit
                                 </button>
                                 <form method='POST' onsubmit='return confirm(\"Are you sure you want to delete this product?\");' style='margin:0;'>
                                     <input type='hidden' name='product_id' value='{$row['product_id']}'>
                                     <button type='submit' name='delete_product' class='btn' style='background-color:#e74c3c; color:white; border:none; padding:5px 10px; cursor:pointer;'>Delete</button>
-                                </form>
-                            </td>";
+                                </form>";
                     }
-                    echo "</tr>";
+                    echo "  </td>
+                        </tr>";
                 }
                 ?>
             </tbody>
         </table>
     </div>
+
+    <!-- View Product Details Modal -->
+    <div id="viewModal" class="modal">
+        <div class="modal-content">
+            <span class="close-btn" onclick="closeViewModal()">&times;</span>
+            <h3 style="margin-bottom:15px; border-bottom:2px solid #eee; padding-bottom:10px;">Product Information</h3>
+            <div id="printableArea" style="line-height:1.8;">
+                <p><strong>Product ID:</strong> <span id="view_product_id"></span></p>
+                <p><strong>Product Name:</strong> <span id="view_product_name"></span></p>
+                <p><strong>Category:</strong> <span id="view_category_name"></span></p>
+                <p><strong>Selling Price:</strong> Rs. <span id="view_unit_price"></span></p>
+                <hr style="margin:10px 0; border:0; border-top:1px solid #eee;">
+                <p><strong>Total Stock Received (Purchased):</strong> <span id="view_total_purchased"></span></p>
+                <p><strong>Total Sales Done:</strong> <span id="view_total_sold"></span></p>
+                <p><strong>Quantity Available (Left):</strong> <strong style="color:#27ae60;" id="view_qty_left"></strong></p>
+            </div>
+            <div style="margin-top:20px; display:flex; justify-content:flex-end;">
+                <button type="button" onclick="printProductDetails()" class="btn" style="background-color:#8e44ad; color:white; padding:8px 15px; border:none; cursor:pointer; font-weight:bold;">
+                    Print / Download PDF
+                </button>
+            </div>
+        </div>
+    </div>
+
     <?php if ($user_role === 'admin'): ?>
     <div id="editModal" class="modal">
         <div class="modal-content">
@@ -158,12 +204,42 @@ if (isset($_POST['delete_product']) && $user_role === 'admin') {
         </div>
     </div>
     <?php endif; ?>
+
     <script src="https://code.jquery.com/jquery-3.7.0.min.js"></script>
     <script src="https://cdn.datatables.net/1.13.6/js/jquery.dataTables.min.js"></script>
     <script>
         $(document).ready(function() {
             $('#productTable').DataTable();
         });
+
+        function openViewModal(id, name, category, price, purchased, sold, qtyLeft) {
+            document.getElementById('view_product_id').innerText = id;
+            document.getElementById('view_product_name').innerText = name;
+            document.getElementById('view_category_name').innerText = category;
+            document.getElementById('view_unit_price').innerText = price;
+            document.getElementById('view_total_purchased').innerText = purchased;
+            document.getElementById('view_total_sold').innerText = sold;
+            document.getElementById('view_qty_left').innerText = qtyLeft;
+            document.getElementById('viewModal').style.display = 'block';
+        }
+
+        function closeViewModal() {
+            document.getElementById('viewModal').style.display = 'none';
+        }
+
+        function printProductDetails() {
+            var printContent = document.getElementById('printableArea').innerHTML;
+            var printWindow = window.open('', '', 'height=500,width=600');
+            printWindow.document.write('<html><head><title>Product Summary Report</title>');
+            printWindow.document.write('<style>body{font-family:Arial,sans-serif; padding:20px; line-height:1.8;}</style>');
+            printWindow.document.write('</head><body>');
+            printWindow.document.write('<h2>Product Summary Report</h2><hr><br>');
+            printWindow.document.write(printContent);
+            printWindow.document.write('</body></html>');
+            printWindow.document.close();
+            printWindow.print();
+        }
+
         function openEditModal(id, name, categoryId, price) {
             document.getElementById('edit_product_id').value = id;
             document.getElementById('edit_product_name').value = name;
@@ -171,13 +247,19 @@ if (isset($_POST['delete_product']) && $user_role === 'admin') {
             document.getElementById('edit_unit_price').value = price;
             document.getElementById('editModal').style.display = 'block';
         }
+
         function closeEditModal() {
             document.getElementById('editModal').style.display = 'none';
         }
+
         window.onclick = function(event) {
-            var modal = document.getElementById('editModal');
-            if (event.target == modal) {
-                modal.style.display = "none";
+            var editModal = document.getElementById('editModal');
+            var viewModal = document.getElementById('viewModal');
+            if (event.target == editModal) {
+                editModal.style.display = "none";
+            }
+            if (event.target == viewModal) {
+                viewModal.style.display = "none";
             }
         }
     </script>

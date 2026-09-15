@@ -22,8 +22,6 @@ if (isset($_POST['update_role'])) {
     <link rel="stylesheet" href="style.css">
 </head>
 <body>
-    <?php include 'navbar.php'; ?>
-
     <div class="content-box" style="max-width:1000px; margin:20px auto; padding:20px;">
         <h3>User Management</h3>
         <?php if (!empty($message)): ?>

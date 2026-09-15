@@ -103,6 +103,11 @@ if (isset($_POST['process_sale']) && !empty($_POST['product_id']) && is_array($_
                 }
             }
 
+            // Insert into sales_payment table
+            $stmt_payment = mysqli_prepare($conn, "INSERT INTO sales_payment (sales_id, user_id, amount, payment_date) VALUES (?, ?, ?, NOW())");
+            mysqli_stmt_bind_param($stmt_payment, "iid", $sales_id, $u_id, $grand_total);
+            mysqli_stmt_execute($stmt_payment);
+
             mysqli_commit($conn);
             echo "<div class='alert' style='background-color:#d4edda; color:#155724; padding:10px; margin-bottom:15px;'>Sale completed successfully! Transaction ID: #{$sales_id}</div>";
 
@@ -223,3 +228,4 @@ while ($p = mysqli_fetch_assoc($avail_products)) {
     </script>
 </body>
 </html>
+
