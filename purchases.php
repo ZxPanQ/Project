@@ -3,6 +3,21 @@ $today = date('Y-m-d');
 $user_role = isset($_SESSION['role']) ? $_SESSION['role'] : 'staff';
 $min_margin_percent = 5.00; // 5% minimum profit margin
 
+// Look up the LAST batch number used for each product
+$last_batches = [];
+$lb_q = mysqli_query($conn, "
+    SELECT b1.product_id, b1.batch_number
+    FROM batch b1
+    INNER JOIN (
+        SELECT product_id, MAX(batch_id) AS max_id
+        FROM batch
+        GROUP BY product_id
+    ) b2 ON b1.product_id = b2.product_id AND b1.batch_id = b2.max_id
+");
+while ($lb = mysqli_fetch_assoc($lb_q)) {
+    $last_batches[$lb['product_id']] = $lb['batch_number'];
+}
+
 // Pass product selling prices to JavaScript via JSON
 $product_prices = [];
 $prods_js = mysqli_query($conn, "SELECT product_id, unit_price FROM product");
@@ -10,24 +25,40 @@ while ($row = mysqli_fetch_assoc($prods_js)) {
     $product_prices[$row['product_id']] = floatval($row['unit_price']);
 }
 
-// Variables to retain form input values across submissions
+// Retain form input values across submissions
 $form_supplier_id = isset($_POST['supplier_id']) ? (int)$_POST['supplier_id'] : 0;
 $form_product_id  = isset($_POST['product_id']) ? (int)$_POST['product_id'] : 0;
 $form_quantity    = isset($_POST['quantity']) ? htmlspecialchars($_POST['quantity']) : '';
 $form_unit_cost   = isset($_POST['unit_cost']) ? htmlspecialchars($_POST['unit_cost']) : '';
-$form_batch_no    = isset($_POST['batch_number']) ? htmlspecialchars($_POST['batch_number']) : '';
 $form_expiry      = isset($_POST['expiry_date']) ? htmlspecialchars($_POST['expiry_date']) : '';
+$form_batch_no    = isset($_POST['batch_number']) ? htmlspecialchars(trim($_POST['batch_number'])) : '';
+
+// If a product was already selected, default the batch to that product's last used batch
+if ($form_batch_no === '' && $form_product_id > 0 && isset($last_batches[$form_product_id])) {
+    $form_batch_no = $last_batches[$form_product_id];
+}
 
 if (isset($_POST['add_purchase'])) {
     $supplier_id       = (int)$_POST['supplier_id'];
     $product_id        = (int)$_POST['product_id'];
     $qty               = (int)$_POST['quantity'];
     $cost              = (float)$_POST['unit_cost'];
-    $batch_no          = mysqli_real_escape_string($conn, trim($_POST['batch_number']));
     $expiry            = mysqli_real_escape_string($conn, $_POST['expiry_date']);
     $u_id              = $_SESSION['user_id'];
     $spoilage_override = isset($_POST['spoilage_override']) ? true : false;
-    
+
+    // Batch number: admin can supply one, staff always uses the product's existing batch
+    if ($user_role === 'admin') {
+        $batch_no = mysqli_real_escape_string($conn, trim($_POST['batch_number']));
+    } else {
+        // For staff, force the last batch used for this product
+        if (isset($last_batches[$product_id])) {
+            $batch_no = mysqli_real_escape_string($conn, $last_batches[$product_id]);
+        } else {
+            $batch_no = mysqli_real_escape_string($conn, trim($_POST['batch_number']));
+        }
+    }
+
     // Fetch product details (unit price) to calculate profit margin
     $prod_res  = mysqli_query($conn, "SELECT product_name, unit_price FROM product WHERE product_id = '$product_id'");
     $prod_data = mysqli_fetch_assoc($prod_res);
@@ -37,25 +68,20 @@ if (isset($_POST['add_purchase'])) {
     $min_required_price = $cost * (1 + ($min_margin_percent / 100));
     $is_low_margin = ($unit_price < $min_required_price);
 
-    // Calculate Days Until Expiry early to prevent undefined variable warnings
+    // Calculate Days Until Expiry
     $today_dt = new DateTime($today);
     $expiry_dt = new DateTime($expiry);
     $days_to_expiry = max(1, $today_dt->diff($expiry_dt)->days);
 
-    // Check if batch number already exists
-    $check_batch = mysqli_query($conn, "SELECT batch_id FROM batch WHERE batch_number = '$batch_no'");
-    
-    if (mysqli_num_rows($check_batch) > 0) {
-        echo "<div class='alert' style='background-color:#f8d7da; color:#721c24; padding:10px; margin-bottom:15px; border-radius:4px;'>Error: Batch number '<strong>" . htmlspecialchars($batch_no) . "</strong>' already exists! Please use a unique batch number.</div>";
+    if ($batch_no === '') {
+        echo "<div class='alert' style='background-color:#f8d7da; color:#721c24; padding:10px; margin-bottom:15px; border-radius:4px;'>Error: Batch number is required.</div>";
     } elseif ($expiry < $today) {
         echo "<div class='alert' style='background-color:#f8d7da; color:#721c24; padding:10px; margin-bottom:15px; border-radius:4px;'>Error: Expiry date cannot be in the past!</div>";
     } elseif ($is_low_margin && $user_role !== 'admin') {
-        // Block non-admin users completely for loss/margin deficit
         echo "<div class='alert' style='background-color:#f8d7da; color:#721c24; padding:10px; margin-bottom:15px; border-radius:4px;'><strong>Margin Error:</strong> The unit cost of Rs. " . number_format($cost, 2) . " with a " . $min_margin_percent . "% margin requires a selling price of at least Rs. " . number_format($min_required_price, 2) . ". Current selling price is Rs. " . number_format($unit_price, 2) . ". Transaction blocked.</div>";
     } else {
         // --- DYNAMIC SPOILAGE & CAPACITY CALCULATION ---
-        
-        // 1. Average Daily Sales over last 30 days
+
         $sales_q = mysqli_query($conn, "
             SELECT COALESCE(SUM(si.quantity), 0) AS total_sold 
             FROM sales_item si 
@@ -67,7 +93,6 @@ if (isset($_POST['add_purchase'])) {
         $total_sold_30 = (int)($sales_data['total_sold'] ?? 0);
         $avg_daily_sales = $total_sold_30 / 30;
 
-        // 2. Existing Unexpired Stock
         $stock_q = mysqli_query($conn, "
             SELECT COALESCE(SUM(quantity_remaining), 0) AS current_stock 
             FROM batch 
@@ -78,14 +103,10 @@ if (isset($_POST['add_purchase'])) {
         $stock_data = mysqli_fetch_assoc($stock_q);
         $current_stock = (int)($stock_data['current_stock'] ?? 0);
 
-        // 3. Expected Demand & Surplus Logic
         $expected_demand = $avg_daily_sales * $days_to_expiry;
         $raw_capacity    = $expected_demand - $current_stock;
-        
-        // Internal surplus tracking
+
         $surplus_stock    = ($raw_capacity < 0) ? abs($raw_capacity) : 0;
-        
-        // Floor capacity at 0 for safe threshold math
         $sellable_capacity = max(0, $raw_capacity);
         $tier2_limit       = $sellable_capacity * 1.5;
 
@@ -93,9 +114,7 @@ if (isset($_POST['add_purchase'])) {
         $is_severe_overpurchase   = (!$has_no_history && $qty > $tier2_limit);
         $is_moderate_overpurchase = (!$has_no_history && ($qty > $sellable_capacity || $surplus_stock > 0));
 
-        // Tier Checks
         if ($is_severe_overpurchase && $user_role !== 'admin') {
-            // Tier 3: Block staff completely
             $surplus_alert = ($surplus_stock > 0) 
                 ? "<br>⚠️ <strong>Existing Surplus:</strong> Unexpired stock already exceeds projected demand by <strong>" . ceil($surplus_stock) . " units</strong>."
                 : "";
@@ -104,9 +123,8 @@ if (isset($_POST['add_purchase'])) {
                 <strong>Critical Spoilage Block:</strong> Based on 30-day sales velocity (~" . number_format($avg_daily_sales, 1) . " sold/day), maximum projected demand before expiry ({$days_to_expiry} days) is <strong>" . ceil($expected_demand) . " units</strong> against {$current_stock} units currently in stock.{$surplus_alert}<br>Purchasing {$qty} units is severely over capacity. Admin permission required.
             </div>";
         } elseif (($is_moderate_overpurchase || $has_no_history) && !$spoilage_override) {
-            // Tier 2 / New Product: Confirmation Box
             $title = $has_no_history ? "No Sales History Warning" : "High Spoilage Risk Warning";
-            
+
             if ($has_no_history) {
                 $message = "This product has 0 sales in the last 30 days. Purchasing <strong>{$qty} units</strong> expiring in {$days_to_expiry} days carries high unsold risk.";
             } elseif ($surplus_stock > 0) {
@@ -135,40 +153,44 @@ if (isset($_POST['add_purchase'])) {
                 </form>
             </div>";
         } else {
-            // Proceed with DB insert
             $total = $qty * $cost;
             mysqli_begin_transaction($conn);
 
             try {
                 mysqli_query($conn, "INSERT INTO purchase (supplier_id, user_id, total_amount) VALUES ('$supplier_id', '$u_id', '$total')");
                 $purchase_id = mysqli_insert_id($conn);
-                
+
                 mysqli_query($conn, "INSERT INTO purchase_item (purchase_id, product_id, quantity, unit_cost) VALUES ('$purchase_id', '$product_id', '$qty', '$cost')");
                 $purchase_item_id = mysqli_insert_id($conn);
-                
-                mysqli_query($conn, "INSERT INTO batch (product_id, purchase_item_id, batch_number, quantity_remaining, expiry_date) VALUES ('$product_id', '$purchase_item_id', '$batch_no', '$qty', '$expiry')");
-                
-                mysqli_query($conn, "INSERT INTO purchase_payment (purchase_id, user_id, amount, payment_date) VALUES ('$purchase_id', '$u_id', '$total', NOW())");
-                
-                mysqli_commit($conn);
-                echo "<div class='alert' style='background-color:#d4edda; color:#155724; padding:10px; margin-bottom:15px; border-radius:4px;'>Stock Purchase Logged Successfully!</div>";
 
-                // Clear input values after successful save
+                // Check if this batch already exists for this product
+                $existing_batch = mysqli_query($conn, "SELECT batch_id, quantity_remaining FROM batch WHERE batch_number = '$batch_no' AND product_id = '$product_id'");
+                
+                if (mysqli_num_rows($existing_batch) > 0) {
+                    // Restock: add quantity to existing batch
+                    $eb = mysqli_fetch_assoc($existing_batch);
+                    $new_qty = $eb['quantity_remaining'] + $qty;
+                    mysqli_query($conn, "UPDATE batch SET quantity_remaining = '$new_qty' WHERE batch_id = '{$eb['batch_id']}'");
+                } else {
+                    // New batch for this product (batch number can be duplicated for different products)
+                    mysqli_query($conn, "INSERT INTO batch (product_id, purchase_item_id, batch_number, quantity_remaining, expiry_date) VALUES ('$product_id', '$purchase_item_id', '$batch_no', '$qty', '$expiry')");
+                }
+
+                mysqli_query($conn, "INSERT INTO purchase_payment (purchase_id, user_id, amount, payment_date) VALUES ('$purchase_id', '$u_id', '$total', NOW())");
+
+                mysqli_commit($conn);
+                echo "<div class='alert' style='background-color:#d4edda; color:#155724; padding:10px; margin-bottom:15px; border-radius:4px;'>Stock Purchase Logged Successfully! Batch: <strong>" . htmlspecialchars($batch_no) . "</strong></div>";
+
                 $form_supplier_id = 0;
                 $form_product_id  = 0;
                 $form_quantity    = '';
                 $form_unit_cost   = '';
-                $form_batch_no    = '';
                 $form_expiry      = '';
+                $form_batch_no    = '';
 
             } catch (mysqli_sql_exception $e) {
                 mysqli_rollback($conn);
-                
-                if ($e->getCode() == 1062) {
-                    echo "<div class='alert' style='background-color:#f8d7da; color:#721c24; padding:10px; margin-bottom:15px; border-radius:4px;'>Error: Batch number '<strong>" . htmlspecialchars($batch_no) . "</strong>' already exists!</div>";
-                } else {
-                    echo "<div class='alert' style='background-color:#f8d7da; color:#721c24; padding:10px; margin-bottom:15px; border-radius:4px;'>Error logging purchase: " . htmlspecialchars($e->getMessage()) . "</div>";
-                }
+                echo "<div class='alert' style='background-color:#f8d7da; color:#721c24; padding:10px; margin-bottom:15px; border-radius:4px;'>Error logging purchase: " . htmlspecialchars($e->getMessage()) . "</div>";
             }
         }
     }
@@ -213,10 +235,17 @@ if (isset($_POST['add_purchase'])) {
                 ?>
             </select>
         </div>
+
         <div>
-            <label>Batch Code/Number</label>
-            <input type="text" name="batch_number" value="<?php echo $form_batch_no; ?>" placeholder="e.g. BATCH-2026-001" required style="width:100%; padding:8px;">
+            <label>Batch Number <?php echo ($user_role !== 'admin') ? '(locked)' : ''; ?></label>
+            <input type="text" name="batch_number" id="batch_number"
+                   value="<?php echo htmlspecialchars($form_batch_no); ?>"
+                   <?php echo ($user_role !== 'admin') ? 'readonly' : ''; ?>
+                   required
+                   placeholder="Select a product first"
+                   style="width:100%; padding:8px; <?php echo ($user_role !== 'admin') ? 'background:#eee; cursor:not-allowed;' : ''; ?>">
         </div>
+
         <div>
             <label>Quantity Received</label>
             <input type="number" name="quantity" min="1" value="<?php echo $form_quantity; ?>" placeholder="e.g. 100" required style="width:100%; padding:8px;">
@@ -237,17 +266,29 @@ if (isset($_POST['add_purchase'])) {
 
 <script>
 const productPrices = <?php echo json_encode($product_prices); ?>;
+const lastBatches   = <?php echo json_encode($last_batches); ?>;
 const minMarginPercent = <?php echo $min_margin_percent; ?>;
 const userRole = <?php echo json_encode($user_role); ?>;
+
+// When product changes, pre-fill batch number with that product's last used batch
+document.getElementById('product_id').addEventListener('change', function() {
+    const pid = this.value;
+    const batchField = document.getElementById('batch_number');
+    if (lastBatches[pid]) {
+        batchField.value = lastBatches[pid];
+    } else {
+        batchField.value = '';
+    }
+});
 
 function validatePurchase() {
     const productId = document.getElementById('product_id').value;
     const unitCost = parseFloat(document.getElementById('unit_cost').value) || 0;
-    
+
     if (productId && productPrices[productId] !== undefined) {
         const currentSellingPrice = productPrices[productId];
         const minRequiredPrice = unitCost * (1 + (minMarginPercent / 100));
-        
+
         if (currentSellingPrice < minRequiredPrice) {
             if (userRole === 'admin') {
                 const confirmed = confirm(
