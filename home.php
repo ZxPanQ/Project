@@ -1,46 +1,64 @@
 <?php
-$res1 = mysqli_query($conn, "SELECT COUNT(*) AS total FROM product");
-$data1 = mysqli_fetch_assoc($res1);
+$user_role = $_SESSION['role'] ?? 'staff';
 
-$res2 = mysqli_query($conn, "SELECT COUNT(*) AS low FROM batch WHERE quantity_remaining > 0 AND quantity_remaining <= 5");
-$data2 = mysqli_fetch_assoc($res2);
+$total_products    = (int)mysqli_fetch_assoc(mysqli_query($conn, "SELECT COUNT(*) AS total FROM product"))['total'];
+$total_customers   = (int)mysqli_fetch_assoc(mysqli_query($conn, "SELECT COUNT(*) AS c FROM customer"))['c'];
+$today_sales       = (float)(mysqli_fetch_assoc(mysqli_query($conn, "SELECT SUM(total_amount) AS s FROM sales WHERE DATE(sales_date) = CURDATE()"))['s'] ?? 0);
+$total_receivables = (float)(mysqli_fetch_assoc(mysqli_query($conn, "SELECT SUM(total_amount - amount_paid) AS r FROM sales WHERE payment_status != 'paid'"))['r'] ?? 0);
+$overdue_count     = (int)mysqli_fetch_assoc(mysqli_query($conn, "SELECT COUNT(*) AS o FROM sales WHERE payment_status != 'paid' AND due_date < CURDATE()"))['o'];
 
-$res3 = mysqli_query($conn, "SELECT SUM(total_amount) AS sales FROM sales WHERE DATE(sales_date) = CURDATE()");
-$data3 = mysqli_fetch_assoc($res3);
-$today_sales = $data3['sales'] ? $data3['sales'] : 0.00;
+// Per-product stock counts (sellable available stock only)
+$low_stock_products = (int)mysqli_fetch_assoc(mysqli_query($conn, "
+    SELECT COUNT(*) AS c FROM (
+        SELECT p.product_id,
+               COALESCE(SUM(CASE WHEN b.status='available' AND b.quantity_remaining > 0 AND b.expiry_date >= CURDATE() THEN b.quantity_remaining ELSE 0 END), 0) AS avail_qty
+        FROM product p LEFT JOIN batch b ON b.product_id = p.product_id
+        GROUP BY p.product_id
+        HAVING avail_qty BETWEEN 1 AND 5
+    ) t"))['c'];
 
-$res4 = mysqli_query($conn, "SELECT COUNT(*) AS total_staff FROM user WHERE role = 'staff'");
-$data4 = mysqli_fetch_assoc($res4);
-
-$user_role = isset($_SESSION['role']) ? $_SESSION['role'] : 'staff';
+$out_of_stock_products = (int)mysqli_fetch_assoc(mysqli_query($conn, "
+    SELECT COUNT(*) AS c FROM (
+        SELECT p.product_id,
+               COALESCE(SUM(CASE WHEN b.status='available' AND b.quantity_remaining > 0 AND b.expiry_date >= CURDATE() THEN b.quantity_remaining ELSE 0 END), 0) AS avail_qty
+        FROM product p LEFT JOIN batch b ON b.product_id = p.product_id
+        GROUP BY p.product_id
+        HAVING avail_qty = 0
+    ) t"))['c'];
 ?>
-<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Home - Dashboard</title>
-</head>
-<body>
-    <div class="card-grid">
-        <div class="card">
-            <h3>TOTAL PRODUCTS</h3>
-            <div class="number"><?php echo $data1['total']; ?></div>
-        </div>
-        <div class="card">
-            <h3>LOW STOCK BATCHES</h3>
-            <div class="number" style="color: #e74c3c;"><?php echo $data2['low']; ?></div>
-        </div>
-        <div class="card">
-            <h3>TODAY'S SALES</h3>
-            <div class="number" style="color: #2ecc71;">Rs.<?php echo number_format($today_sales, 2); ?></div>
-        </div>
-        <?php if ($user_role === 'admin'): ?>
-        <div class="card">
-            <h3>ACTIVE STAFF</h3>
-            <div class="number" style="color: #3498db;"><?php echo $data4['total_staff']; ?></div>
-        </div>
-        <?php endif; ?>
+
+<div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(220px, 1fr)); gap:20px; margin-bottom:30px;">
+    <div class="card" style="border-left:4px solid #2ecc71;">
+        <h3>TODAY'S SALES</h3>
+        <div class="number" style="color:#2ecc71;">Rs.<?php echo number_format($today_sales, 2); ?></div>
+        <div style="font-size:0.8rem; color:#666; margin-top:5px;">Total invoiced today</div>
     </div>
-</body>
-</html>
+    <div class="card" style="border-left:4px solid #e67e22;">
+        <h3>TOTAL RECEIVABLES</h3>
+        <div class="number" style="color:#e67e22;">Rs.<?php echo number_format($total_receivables, 2); ?></div>
+        <div style="font-size:0.8rem; color:#666; margin-top:5px;">Money owed by customers</div>
+    </div>
+    <div class="card" style="border-left:4px solid #e74c3c;">
+        <h3>OVERDUE INVOICES</h3>
+        <div class="number" style="color:#e74c3c;"><?php echo $overdue_count; ?></div>
+        <div style="font-size:0.8rem; color:#666; margin-top:5px;">Past due &amp; unpaid</div>
+    </div>
+    <div class="card" style="border-left:4px solid #f1c40f;">
+        <h3>LOW STOCK PRODUCTS</h3>
+        <div class="number" style="color:#f1c40f;"><?php echo $low_stock_products; ?></div>
+        <div style="font-size:0.8rem; color:#666; margin-top:5px;">5 or fewer units available</div>
+    </div>
+    <div class="card" style="border-left:4px solid #7f8c8d;">
+        <h3>FINISHED / OUT OF STOCK</h3>
+        <div class="number" style="color:#7f8c8d;"><?php echo $out_of_stock_products; ?></div>
+        <div style="font-size:0.8rem; color:#666; margin-top:5px;">0 units available</div>
+    </div>
+    <div class="card" style="border-left:4px solid #3498db;">
+        <h3>TOTAL PRODUCTS</h3>
+        <div class="number" style="color:#3498db;"><?php echo $total_products; ?></div>
+    </div>
+    <div class="card" style="border-left:4px solid #9b59b6;">
+        <h3>TOTAL CUSTOMERS</h3>
+        <div class="number" style="color:#9b59b6;"><?php echo $total_customers; ?></div>
+    </div>
+</div>
