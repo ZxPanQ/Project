@@ -1,231 +1,415 @@
 <?php
-// Process Sale (Product-based with Automatic FIFO Batch Deduction)
+$user_role = isset($_SESSION['role']) ? $_SESSION['role'] : 'staff';
+
+if (!in_array($user_role, ['admin', 'staff'], true)) {
+    echo "<div class='content-box' style='color:#721c24; background:#f8d7da;'>
+            <h3>Access Denied</h3><p>Only Admin and Staff can access Sales.</p>
+          </div>";
+    return;
+}
+
+$success_msg = '';
+$error_msgs  = [];
+$is_admin    = ($user_role === 'admin');
+
+// Active customers
+$customers = mysqli_query($conn, "SELECT * FROM customer WHERE is_active = 1 ORDER BY business_name");
+
+// ============================================================
+// PROCESS SALE
+// ============================================================
 if (isset($_POST['process_sale']) && !empty($_POST['product_id']) && is_array($_POST['product_id'])) {
-    $u_id        = $_SESSION['user_id'];
-    $raw_prods   = $_POST['product_id'];
-    $raw_qtys    = $_POST['quantity'] ?? [];
-    
-    // Step 1: Consolidate quantities for duplicated products in the same POST request
-    $requested_items = [];
-    foreach ($raw_prods as $i => $pid) {
-        $p_id = (int)$pid;
-        $qty  = isset($raw_qtys[$i]) ? (int)$raw_qtys[$i] : 0;
-        
-        if ($p_id > 0 && $qty > 0) {
-            if (!isset($requested_items[$p_id])) {
-                $requested_items[$p_id] = 0;
-            }
-            $requested_items[$p_id] += $qty;
-        }
+    $u_id             = (int)$_SESSION['user_id'];
+    $customer_id      = (int)$_POST['customer_id'];
+    $payment_type     = $_POST['payment_type'] ?? 'paid';
+    $due_date         = mysqli_real_escape_string($conn, $_POST['due_date'] ?? '');
+    $delivery_address = mysqli_real_escape_string($conn, trim($_POST['delivery_address'] ?? ''));
+    $admin_bypass     = ($is_admin && isset($_POST['admin_bypass']));
+
+    if ($customer_id <= 0) {
+        $error_msgs[] = "Please select a customer.";
     }
 
-    $grand_total = 0;
-    $errors      = [];
-    $sale_items  = [];
+    // Walk-in Customer (ID 1) cannot use credit
+    if ($payment_type === 'credit' && $customer_id === 1) {
+        $error_msgs[] = "Credit is not allowed for Walk-in Customer.";
+    }
 
-    // Step 2: Validate total available stock per requested product
-    foreach ($requested_items as $product_id => $req_qty) {
-        $stmt = mysqli_prepare($conn, "
-            SELECT p.product_name, p.unit_price, COALESCE(SUM(b.quantity_remaining), 0) AS total_stock 
-            FROM product p 
-            LEFT JOIN batch b ON p.product_id = b.product_id AND b.quantity_remaining > 0 
-            WHERE p.product_id = ? 
-            GROUP BY p.product_id, p.product_name, p.unit_price
-        ");
-        mysqli_stmt_bind_param($stmt, "i", $product_id);
-        mysqli_stmt_execute($stmt);
-        $result  = mysqli_stmt_get_result($stmt);
-        $product = mysqli_fetch_assoc($result);
+    $product_ids = $_POST['product_id'];
+    $quantities  = $_POST['quantity'] ?? [];
 
-        if (!$product || $product['total_stock'] < $req_qty) {
-            $prod_name = $product['product_name'] ?? 'Selected item';
-            $avail     = $product['total_stock'] ?? 0;
-            $errors[]  = "Not enough stock for <strong>" . htmlspecialchars($prod_name) . "</strong>. Requested: {$req_qty}, Available: {$avail}.";
+    $grand_subtotal = 0;
+    $sale_items     = [];
+
+    foreach ($product_ids as $i => $pid) {
+        $product_id = (int)$pid;
+        $req_qty    = (int)($quantities[$i] ?? 0);
+        if ($product_id == 0 || $req_qty < 1) continue;
+
+        $p_q = mysqli_query($conn,
+            "SELECT p.*, COALESCE(SUM(GREATEST(0, b.quantity_remaining - b.reserved_qty)), 0) AS available
+             FROM product p
+             LEFT JOIN batch b ON p.product_id = b.product_id
+                AND b.status = 'available'
+                AND b.quantity_remaining > b.reserved_qty
+             WHERE p.product_id = '$product_id'
+             GROUP BY p.product_id");
+        $product = mysqli_fetch_assoc($p_q);
+
+        if (!$product) {
+            $error_msgs[] = "Invalid product selected.";
+            continue;
+        }
+
+        $min_qty = (int)$product['min_order_qty'];
+        if ($req_qty < $min_qty) {
+            $error_msgs[] = "Minimum order quantity for <strong>" . htmlspecialchars($product['product_name']) . "</strong> is {$min_qty}. You entered {$req_qty}.";
+            continue;
+        }
+
+        if ((int)$product['available'] < $req_qty) {
+            $error_msgs[] = "Not enough available stock for <strong>" . htmlspecialchars($product['product_name']) . "</strong>. Requested: {$req_qty}, Available: {$product['available']}.";
+            continue;
+        }
+
+        $price = ((float)$product['wholesale_price'] > 0) ? (float)$product['wholesale_price'] : (float)$product['unit_price'];
+        $subtotal = $price * $req_qty;
+        $grand_subtotal += $subtotal;
+
+        $sale_items[] = [
+            'product_id' => $product_id,
+            'req_qty'    => $req_qty,
+            'unit_price' => $price
+        ];
+    }
+
+    $tax_rate   = 13.00;
+    $tax_amount = $grand_subtotal * ($tax_rate / 100);
+    $grand_total = $grand_subtotal + $tax_amount;
+
+    if ($payment_type === 'credit' && empty($error_msgs) && $customer_id !== 1) {
+        if (empty($due_date)) {
+            $error_msgs[] = "Due date is required for credit sales.";
         } else {
-            $subtotal     = $product['unit_price'] * $req_qty;
-            $grand_total += $subtotal;
-            $sale_items[] = [
-                'product_id' => $product_id,
-                'req_qty'    => $req_qty,
-                'unit_price' => $product['unit_price']
-            ];
+            $customer = mysqli_fetch_assoc(mysqli_query($conn, "SELECT * FROM customer WHERE customer_id = '$customer_id'"));
+            $outstanding = (float)mysqli_fetch_assoc(mysqli_query($conn,
+                "SELECT COALESCE(SUM(total_amount - amount_paid), 0) AS o
+                 FROM sales WHERE customer_id = '$customer_id' AND payment_status != 'paid'"))['o'];
+            $available_credit = (float)$customer['credit_limit'] - $outstanding;
+            if ($grand_total > $available_credit) {
+                $error_msgs[] = "Credit limit exceeded for <strong>" . htmlspecialchars($customer['business_name']) . "</strong>. Available credit: Rs. " . number_format($available_credit, 2) . ", Required: Rs. " . number_format($grand_total, 2);
+            }
         }
     }
 
-    // Step 3: Atomic Sale Processing via Database Transactions & FIFO
-    if (empty($errors) && !empty($sale_items)) {
-        mysqli_begin_transaction($conn);
+    // ============================================================
+    // CREATE SALE
+    // ============================================================
+    if (empty($error_msgs) && !empty($sale_items)) {
+        $date_prefix = 'INV-' . date('Ymd') . '-';
+        $c_row = mysqli_fetch_assoc(mysqli_query($conn, "SELECT COUNT(*) AS c FROM sales WHERE invoice_number LIKE '{$date_prefix}%'"));
+        $invoice_number = $date_prefix . str_pad(((int)$c_row['c'] + 1), 4, '0', STR_PAD_LEFT);
 
+        $amount_paid    = ($payment_type === 'paid') ? $grand_total : 0;
+        $payment_status = ($payment_type === 'paid') ? 'paid' : 'unpaid';
+        $due_date_sql   = ($payment_type === 'credit' && $due_date !== '') ? "'$due_date'" : "NULL";
+
+        $initial_status     = $admin_bypass ? 'delivered' : 'pending';
+        $delivery_date_sql  = $admin_bypass ? 'NOW()' : 'NULL';
+
+        mysqli_begin_transaction($conn);
         try {
-            // Insert Sales Header
-            $stmt_sale = mysqli_prepare($conn, "INSERT INTO sales (user_id, total_amount) VALUES (?, ?)");
-            mysqli_stmt_bind_param($stmt_sale, "id", $u_id, $grand_total);
-            mysqli_stmt_execute($stmt_sale);
+            $sql = "INSERT INTO sales
+                    (invoice_number, customer_id, user_id, subtotal, tax_rate, tax_amount,
+                     total_amount, amount_paid, payment_status, due_date,
+                     delivery_status, delivery_date, delivery_address)
+                    VALUES
+                    ('$invoice_number', '$customer_id', '$u_id', '$grand_subtotal', '$tax_rate', '$tax_amount',
+                     '$grand_total', '$amount_paid', '$payment_status', $due_date_sql,
+                     '$initial_status', $delivery_date_sql, '$delivery_address')";
+            if (!mysqli_query($conn, $sql)) throw new Exception(mysqli_error($conn));
             $sales_id = mysqli_insert_id($conn);
 
-            // Prepared Statements for Sales Details and Batch Deductions
-            $stmt_item   = mysqli_prepare($conn, "INSERT INTO sales_item (sales_id, product_id, batch_id, quantity, unit_price, subtotal) VALUES (?, ?, ?, ?, ?, ?)");
-            $stmt_update = mysqli_prepare($conn, "UPDATE batch SET quantity_remaining = ? WHERE batch_id = ?");
-
             foreach ($sale_items as $item) {
-                $p_id       = $item['product_id'];
-                $rem_to_ded = $item['req_qty'];
-                $unit_price = $item['unit_price'];
+                $p_id       = (int)$item['product_id'];
+                $q          = (int)$item['req_qty'];
+                $unit_price = (float)$item['unit_price'];
+                $sub        = $q * $unit_price;
 
-                // Retrieve active batches sorted by Expiry Date (FIFO)
-                $stmt_batch = mysqli_prepare($conn, "SELECT batch_id, quantity_remaining FROM batch WHERE product_id = ? AND quantity_remaining > 0 ORDER BY expiry_date ASC, batch_id ASC");
-                mysqli_stmt_bind_param($stmt_batch, "i", $p_id);
-                mysqli_stmt_execute($stmt_batch);
-                $b_res = mysqli_stmt_get_result($stmt_batch);
-
-                while ($batch = mysqli_fetch_assoc($b_res)) {
-                    if ($rem_to_ded <= 0) break;
-
-                    $batch_id   = $batch['batch_id'];
-                    $available  = $batch['quantity_remaining'];
-                    $deduct_qty = min($rem_to_ded, $available);
-                    $item_sub   = $deduct_qty * $unit_price;
-
-                    // Log Sale Item linked to specific batch
-                    mysqli_stmt_bind_param($stmt_item, "iiiddd", $sales_id, $p_id, $batch_id, $deduct_qty, $unit_price, $item_sub);
-                    mysqli_stmt_execute($stmt_item);
-
-                    // Update batch stock balance
-                    $new_qty = $available - $deduct_qty;
-                    mysqli_stmt_bind_param($stmt_update, "ii", $new_qty, $batch_id);
-                    mysqli_stmt_execute($stmt_update);
-
-                    $rem_to_ded -= $deduct_qty;
-                }
-
-                if ($rem_to_ded > 0) {
-                    throw new Exception("Inventory mismatch during checkout for Product ID: " . $p_id);
+                if ($admin_bypass) {
+                    // Deduct immediately FIFO
+                    $rem = $q;
+                    $b_q = mysqli_query($conn,
+                        "SELECT * FROM batch
+                         WHERE product_id = $p_id AND status = 'available'
+                           AND quantity_remaining > reserved_qty
+                         ORDER BY expiry_date ASC, batch_id ASC");
+                    while ($batch = mysqli_fetch_assoc($b_q)) {
+                        if ($rem <= 0) break;
+                        $avail = (int)$batch['quantity_remaining'] - (int)$batch['reserved_qty'];
+                        if ($avail <= 0) continue;
+                        $deduct = min($rem, $avail);
+                        $new_qty = (int)$batch['quantity_remaining'] - $deduct;
+                        mysqli_query($conn, "UPDATE batch SET quantity_remaining = $new_qty WHERE batch_id = {$batch['batch_id']}");
+                        mysqli_query($conn,
+                            "INSERT INTO sales_item (sales_id, product_id, batch_id, quantity, unit_price, subtotal)
+                             VALUES ($sales_id, $p_id, {$batch['batch_id']}, $deduct, $unit_price, " . ($deduct * $unit_price) . ")");
+                        $rem -= $deduct;
+                    }
+                    if ($rem > 0) throw new Exception("Not enough stock for product ID $p_id.");
+                } else {
+                    // Pending sale: leave batch_id NULL until Admin fulfills in My Tasks
+                    mysqli_query($conn,
+                        "INSERT INTO sales_item (sales_id, product_id, batch_id, quantity, unit_price, subtotal)
+                         VALUES ($sales_id, $p_id, NULL, $q, $unit_price, $sub)");
                 }
             }
 
-            // Insert into sales_payment table
-            $stmt_payment = mysqli_prepare($conn, "INSERT INTO sales_payment (sales_id, user_id, amount, payment_date) VALUES (?, ?, ?, NOW())");
-            mysqli_stmt_bind_param($stmt_payment, "iid", $sales_id, $u_id, $grand_total);
-            mysqli_stmt_execute($stmt_payment);
+            if ($payment_type === 'paid') {
+                mysqli_query($conn,
+                    "INSERT INTO sales_payment (sales_id, user_id, amount, payment_method, payment_date)
+                     VALUES ($sales_id, $u_id, '$grand_total', 'cash', NOW())");
+            }
 
             mysqli_commit($conn);
-            echo "<div class='alert' style='background-color:#d4edda; color:#155724; padding:10px; margin-bottom:15px;'>Sale completed successfully! Transaction ID: #{$sales_id}</div>";
 
+            $success_msg = "Invoice <strong>$invoice_number</strong> generated! Total: Rs. " . number_format($grand_total, 2);
+            if (!$admin_bypass) {
+                $success_msg .= "<br><small>Sent to <strong>My Tasks</strong> for Admin Fulfiller / Dispatcher / Delivery Confirm.</small>";
+            } else {
+                $success_msg .= "<br><small>Admin bypass: stock deducted immediately, marked delivered.</small>";
+            }
+            $success_msg .= "<br><br><a href='invoice.php?id=$sales_id' target='_blank' class='btn' style='background:#8e44ad;'>View &amp; Print Invoice</a>";
+            $_POST = array();
         } catch (Exception $e) {
             mysqli_rollback($conn);
-            echo "<div class='alert' style='background-color:#f8d7da; color:#721c24; padding:10px; margin-bottom:15px;'>Transaction Failed: " . htmlspecialchars($e->getMessage()) . "</div>";
-        }
-    } else {
-        foreach ($errors as $err) {
-            echo "<div class='alert' style='background-color:#f8d7da; color:#721c24; margin-bottom:10px; padding:10px;'>$err</div>";
+            $error_msgs[] = "Database error: " . htmlspecialchars($e->getMessage());
         }
     }
-}
-
-// Fetch products with combined active stock totals
-$prod_query = "SELECT p.product_id, p.product_name, p.unit_price, SUM(b.quantity_remaining) AS total_stock 
-               FROM product p 
-               JOIN batch b ON p.product_id = b.product_id 
-               WHERE b.quantity_remaining > 0 
-               GROUP BY p.product_id, p.product_name, p.unit_price 
-               HAVING total_stock > 0";
-$avail_products = mysqli_query($conn, $prod_query);
-
-$product_options = "<option value='' data-price='0'>Select Product</option>";
-while ($p = mysqli_fetch_assoc($avail_products)) {
-    $product_options .= "<option value='{$p['product_id']}' data-price='{$p['unit_price']}'>"
-        . htmlspecialchars($p['product_name']) . " (Total Stock: {$p['total_stock']}) - Rs.{$p['unit_price']}"
-        . "</option>";
 }
 ?>
-<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>POS Sales Entry</title>
-</head>
-<body>
-    <div class="content-box">
-        <h3>New Sale Transaction</h3>
-        <form method="POST" action="dashboard.php?page=sales" id="posForm">
 
-            <table id="itemsTable" style="width:100%; border-collapse:collapse; margin-bottom:10px;">
-                <thead>
-                    <tr>
-                        <th style="text-align:left; padding:6px;">Product</th>
-                        <th style="text-align:left; padding:6px;">Qty</th>
-                        <th style="text-align:left; padding:6px;">Subtotal</th>
-                        <th style="padding:6px;"></th>
-                    </tr>
-                </thead>
-                <tbody id="itemsBody">
-                    <tr class="item-row">
-                        <td style="padding:6px;">
-                            <select name="product_id[]" required onchange="recalcTotal()" style="width:100%; padding:8px;">
-                                <?php echo $product_options; ?>
-                            </select>
-                        </td>
-                        <td style="padding:6px;">
-                            <input type="number" name="quantity[]" min="1" value="1" required oninput="recalcTotal()" style="width:80px; padding:8px;">
-                        </td>
-                        <td style="padding:6px;">
-                            <input type="text" readonly value="0.00" class="row-subtotal" style="width:90px; padding:8px; background:#eee;">
-                        </td>
-                        <td style="padding:6px;">
-                            <button type="button" onclick="removeRow(this)" class="btn" style="background:#e74c3c; color:#fff; border:none; padding:8px 12px; cursor:pointer;">✕</button>
-                        </td>
-                    </tr>
-                </tbody>
-            </table>
+<div class="content-box">
+    <h3>Create Wholesale Invoice</h3>
 
-            <button type="button" onclick="addRow()" class="btn" style="background:#3498db; color:#fff; border:none; padding:8px 12px; cursor:pointer; margin-bottom:15px;">+ Add Item</button>
+    <?php if (!empty($success_msg)): ?>
+        <div class="alert" style="background:#d4edda; color:#155724; padding:10px; margin-bottom:15px; border-radius:4px;">
+            <?php echo $success_msg; ?>
+        </div>
+    <?php endif; ?>
 
-            <div class="form-group" style="margin-bottom:15px;">
-                <label style="display:block; font-weight:bold;">Grand Total (Rs.)</label>
-                <input type="text" id="grandTotal" readonly value="0.00" style="padding:8px; background:#eee; font-weight:bold;">
+    <?php foreach ($error_msgs as $err): ?>
+        <div class="alert" style="padding:10px; margin-bottom:15px; border-radius:4px;">
+            <?php echo $err; ?>
+        </div>
+    <?php endforeach; ?>
+
+    <form method="POST" action="dashboard.php?page=sales" id="posForm">
+        <div style="display:grid; grid-template-columns:1fr 1fr; gap:15px; margin-bottom:15px;">
+            <div>
+                <label style="font-weight:bold; display:block; margin-bottom:5px;">Customer</label>
+                <select name="customer_id" id="customer_id" required onchange="handleCustomerChange()" style="width:100%; padding:8px;">
+                    <option value="">Select Customer</option>
+                    <?php
+                    mysqli_data_seek($customers, 0);
+                    while ($c = mysqli_fetch_assoc($customers)) {
+                        $sel = (isset($_POST['customer_id']) && (int)$_POST['customer_id'] === (int)$c['customer_id']) ? 'selected' : '';
+                        echo "<option value='{$c['customer_id']}' $sel>" . htmlspecialchars($c['business_name']) . "</option>";
+                    }
+                    ?>
+                </select>
             </div>
+            <div>
+                <label style="font-weight:bold; display:block; margin-bottom:5px;">Payment Type</label>
+                <select name="payment_type" id="payment_type" required onchange="toggleDueDate()" style="width:100%; padding:8px;">
+                    <option value="paid">Paid Now</option>
+                    <option value="credit" id="credit_option">Credit</option>
+                </select>
+            </div>
+            <div id="due_date_div" style="display:none; grid-column:span 2;">
+                <label style="font-weight:bold; display:block; margin-bottom:5px;">Due Date</label>
+                <input type="date" name="due_date" id="due_date" min="<?php echo date('Y-m-d', strtotime('+1 day')); ?>" style="width:100%; padding:8px;">
+            </div>
+            <div style="grid-column:span 2;">
+                <label style="font-weight:bold; display:block; margin-bottom:5px;">Delivery Address</label>
+                <textarea name="delivery_address" rows="2" placeholder="Where should the goods be delivered?" style="width:100%; padding:8px; box-sizing:border-box;"></textarea>
+            </div>
+            <?php if ($is_admin): ?>
+            <div style="grid-column:span 2; background:#fff3cd; padding:10px; border-radius:4px; border:1px solid #ffeeba;">
+                <label style="display:flex; align-items:center; gap:8px; cursor:pointer;">
+                    <input type="checkbox" name="admin_bypass" value="1" style="width:auto;">
+                    <span><strong>Admin bypass:</strong> Complete sale immediately (skip My Tasks Fulfiller / Dispatcher / Delivery Confirm and deduct stock now).</span>
+                </label>
+            </div>
+            <?php endif; ?>
+        </div>
 
-            <button type="submit" name="process_sale" class="btn" style="background-color:#2ecc71; padding:10px 15px; border:none; color:white; cursor:pointer;">Complete Sale</button>
-        </form>
-    </div>
+        <table id="itemsTable" style="width:100%; border-collapse:collapse; margin-bottom:10px;">
+            <thead>
+                <tr style="background:#f8f9fa; border-bottom:2px solid #dee2e6;">
+                    <th style="text-align:left; padding:10px;">Product</th>
+                    <th style="text-align:left; padding:10px; width:120px;">Qty</th>
+                    <th style="text-align:left; padding:10px; width:120px;">Price (Rs.)</th>
+                    <th style="text-align:left; padding:10px; width:120px;">Subtotal</th>
+                    <th style="padding:10px; width:50px;"></th>
+                </tr>
+            </thead>
+            <tbody id="itemsBody"></tbody>
+        </table>
 
-    <script>
-    var productOptionsHTML = <?php echo json_encode($product_options); ?>;
+        <button type="button" onclick="addRow()" class="btn" style="background:#3498db; margin-bottom:15px;">+ Add Item</button>
 
-    function addRow() {
-        var tbody = document.getElementById('itemsBody');
-        var newRow = document.createElement('tr');
-        newRow.className = 'item-row';
-        newRow.innerHTML = '<td style="padding:6px;"><select name="product_id[]" required onchange="recalcTotal()" style="width:100%; padding:8px;">' + productOptionsHTML + '</select></td>'
-            + '<td style="padding:6px;"><input type="number" name="quantity[]" min="1" value="1" required oninput="recalcTotal()" style="width:80px; padding:8px;"></td>'
-            + '<td style="padding:6px;"><input type="text" readonly value="0.00" class="row-subtotal" style="width:90px; padding:8px; background:#eee;"></td>'
-            + '<td style="padding:6px;"><button type="button" onclick="removeRow(this)" class="btn" style="background:#e74c3c; color:#fff; border:none; padding:8px 12px; cursor:pointer;">✕</button></td>';
-        tbody.appendChild(newRow);
+        <div style="background:#f8f9fa; padding:15px; border-radius:4px; border:1px solid #ddd; margin-bottom:15px; max-width:400px;">
+            <div style="display:flex; justify-content:space-between; margin-bottom:5px;">
+                <span>Subtotal:</span><span>Rs. <span id="lbl_subtotal">0.00</span></span>
+            </div>
+            <div style="display:flex; justify-content:space-between; margin-bottom:5px;">
+                <span>VAT (13%):</span><span>Rs. <span id="lbl_tax">0.00</span></span>
+            </div>
+            <div style="display:flex; justify-content:space-between; font-weight:bold; font-size:1.2rem; border-top:1px solid #ccc; padding-top:5px;">
+                <span>Grand Total:</span><span>Rs. <span id="lbl_grand_total">0.00</span></span>
+            </div>
+        </div>
+
+        <button type="submit" name="process_sale" class="btn" style="background-color:#2ecc71; padding:10px 15px; color:white; font-weight:bold;">
+            Generate Invoice
+        </button>
+    </form>
+</div>
+
+<script>
+var products = [
+    <?php
+    $prod_list = [];
+    $avail_p = mysqli_query($conn,
+        "SELECT p.*, COALESCE(SUM(GREATEST(0, b.quantity_remaining - b.reserved_qty)), 0) AS total_stock
+         FROM product p
+         JOIN batch b ON p.product_id = b.product_id
+         WHERE b.status = 'available' AND b.quantity_remaining > b.reserved_qty
+         GROUP BY p.product_id
+         HAVING total_stock > 0");
+    while ($p = mysqli_fetch_assoc($avail_p)) {
+        $price = ((float)$p['wholesale_price'] > 0) ? (float)$p['wholesale_price'] : (float)$p['unit_price'];
+        $prod_list[] = json_encode([
+            'id'      => (int)$p['product_id'],
+            'name'    => htmlspecialchars($p['product_name']),
+            'price'   => $price,
+            'stock'   => (int)$p['total_stock'],
+            'min_qty' => (int)$p['min_order_qty']
+        ]);
     }
+    echo implode(',', $prod_list);
+    ?>
+];
 
-    function removeRow(btn) {
-        var rows = document.querySelectorAll('.item-row');
-        if (rows.length > 1) {
-            btn.closest('tr').remove();
-            recalcTotal();
+function addRow() {
+    var tbody = document.getElementById('itemsBody');
+    var newRow = document.createElement('tr');
+    newRow.className = 'item-row';
+
+    var optionsHtml = '<option value="">Select Product</option>';
+    products.forEach(function(p) {
+        optionsHtml += `<option value="${p.id}" data-price="${p.price}" data-stock="${p.stock}" data-min="${p.min_qty}">${p.name} (Stock: ${p.stock}) - Rs.${p.price}</option>`;
+    });
+
+    newRow.innerHTML = `
+        <td style="padding:10px; border-bottom:1px solid #eee;">
+            <select name="product_id[]" required onchange="recalcTotal()" style="width:100%; padding:8px;">
+                ${optionsHtml}
+            </select>
+        </td>
+        <td style="padding:10px; border-bottom:1px solid #eee;">
+            <input type="number" name="quantity[]" min="1" value="1" required oninput="recalcTotal()" style="width:100%; padding:8px;">
+            <div class="min-qty-note" style="font-size:0.75rem; color:#e67e22; display:none;"></div>
+        </td>
+        <td style="padding:10px; border-bottom:1px solid #eee;">
+            <input type="text" readonly value="0.00" class="row-price" style="width:100%; padding:8px; background:#eee;">
+        </td>
+        <td style="padding:10px; border-bottom:1px solid #eee;">
+            <input type="text" readonly value="0.00" class="row-subtotal" style="width:100%; padding:8px; background:#eee;">
+        </td>
+        <td style="padding:10px; border-bottom:1px solid #eee; text-align:center;">
+            <button type="button" onclick="removeRow(this)" class="btn" style="background:#e74c3c; color:white; border:none; padding:5px 10px; cursor:pointer;">✕</button>
+        </td>
+    `;
+    tbody.appendChild(newRow);
+}
+
+function removeRow(btn) {
+    var rows = document.querySelectorAll('.item-row');
+    if (rows.length > 1) {
+        btn.closest('tr').remove();
+        recalcTotal();
+    }
+}
+
+function handleCustomerChange() {
+    var cid       = parseInt(document.getElementById('customer_id').value) || 0;
+    var creditOpt = document.getElementById('credit_option');
+    var payType   = document.getElementById('payment_type');
+
+    if (cid === 1) {
+        creditOpt.disabled = true;
+        payType.value = 'paid';
+    } else {
+        creditOpt.disabled = false;
+    }
+    toggleDueDate();
+}
+
+function toggleDueDate() {
+    var type = document.getElementById('payment_type').value;
+    var cid  = parseInt(document.getElementById('customer_id').value) || 0;
+    var show = (type === 'credit' && cid !== 1);
+    document.getElementById('due_date_div').style.display = show ? 'block' : 'none';
+    document.getElementById('due_date').required = show;
+}
+
+function recalcTotal() {
+    var grand_subtotal = 0;
+    document.querySelectorAll('.item-row').forEach(function(row) {
+        var sel        = row.querySelector('select');
+        var qtyInput   = row.querySelector('input[name="quantity[]"]');
+        var priceInput = row.querySelector('.row-price');
+        var subInput   = row.querySelector('.row-subtotal');
+        var minNote    = row.querySelector('.min-qty-note');
+
+        var opt = sel.options[sel.selectedIndex];
+        if (!opt || !opt.value) {
+            priceInput.value = '0.00';
+            subInput.value   = '0.00';
+            minNote.style.display = 'none';
+            return;
         }
-    }
 
-    function recalcTotal() {
-        var rows = document.querySelectorAll('.item-row');
-        var grand = 0;
-        rows.forEach(function(row) {
-            var sel   = row.querySelector('select');
-            var price = parseFloat(sel.options[sel.selectedIndex].getAttribute('data-price')) || 0;
-            var qty   = parseInt(row.querySelector('input[type=number]').value) || 0;
-            var sub   = price * qty;
-            row.querySelector('.row-subtotal').value = sub.toFixed(2);
-            grand += sub;
-        });
-        document.getElementById('grandTotal').value = grand.toFixed(2);
-    }
-    </script>
-</body>
-</html>
+        var price  = parseFloat(opt.getAttribute('data-price')) || 0;
+        var minQty = parseInt(opt.getAttribute('data-min')) || 1;
+        var qty    = parseInt(qtyInput.value) || 0;
 
+        if (qty < minQty) {
+            minNote.textContent = 'Min order: ' + minQty;
+            minNote.style.display = 'block';
+            qtyInput.setCustomValidity('Minimum order quantity is ' + minQty);
+        } else {
+            minNote.style.display = 'none';
+            qtyInput.setCustomValidity('');
+        }
+
+        var sub = price * qty;
+        priceInput.value = price.toFixed(2);
+        subInput.value   = sub.toFixed(2);
+        grand_subtotal  += sub;
+    });
+
+    var tax = grand_subtotal * 0.13;
+    document.getElementById('lbl_subtotal').innerText    = grand_subtotal.toFixed(2);
+    document.getElementById('lbl_tax').innerText         = tax.toFixed(2);
+    document.getElementById('lbl_grand_total').innerText = (grand_subtotal + tax).toFixed(2);
+}
+
+window.onload = function() {
+    addRow();
+    recalcTotal();
+    handleCustomerChange();
+};
+</script>
